@@ -16,6 +16,9 @@ each screenshot once:
 3. Requests (kind == "request") are appended to <out_dir>/leads.jsonl, deduplicated
    by group + sender + quote. Neighboring screens overlap, so the same message is
    usually seen twice; only the first sighting is kept.
+Also, before step 1, every screenshot's OCR text is checked for a "join our group" QR
+   card (harvestradar/group_qr.py, a rule, no model). Those go to leads.jsonl too, as
+   kind == "group_qr", even when the prefilter then drops the screenshot.
 
 <out_dir>/processed.jsonl records what happened to each screenshot. A screenshot
 counts as done once it was dropped or extracted; one that was kept but not sent
@@ -36,6 +39,7 @@ from pathlib import Path
 import httpx
 
 from harvestradar.collector.safety import normalize
+from harvestradar.group_qr import QR_RULE_VERSION, group_qr_leads
 from harvestradar.prefilter import DEFAULT_LOCAL_MODEL, OLLAMA_URL, PREFILTER_VERSION, prefilter
 from harvestradar.prompt import PROMPT_VERSION
 
@@ -97,6 +101,7 @@ class Totals:
     same_as_sent: int = 0
     errors: int = 0
     new_leads: int = 0
+    group_qr: int = 0
     duplicates: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -138,6 +143,18 @@ def process(out_dir: Path, cloud_model: str | None, local_model: str | None,
             append_jsonl(processed_path, {**record, "status": "error", "error": "screenshot missing"})
             log(f"  {path.name}  缺图，跳过")
             continue
+
+        # Group QR cards first: a screen with only a QR code has no item words and the prefilter drops it
+        for lead in group_qr_leads(shot.get("ocr_text") or "", shot.get("captured_at")):
+            qr_key = lead_key(shot.get("group", ""), lead)
+            if qr_key in seen:
+                continue
+            seen.add(qr_key)
+            t.group_qr += 1
+            append_jsonl(leads_path, {**lead, "group": shot.get("group", ""), "file": shot["file"],
+                                      "captured_at": shot.get("captured_at"), "found_at": record["at"],
+                                      "model": "rule", "prompt_version": f"qr-{QR_RULE_VERSION}"})
+            log(f"  ▣ 加群二维码 · {shot.get('group', '')} · {lead['sender']}：「{lead['quote']}」")
 
         key = screen_key(shot)
         if key in sent:
@@ -230,6 +247,8 @@ def main() -> None:
     t = process(out, cloud, local, limit=args.limit)
     print(f"\n处理了 {t.screenshots} 张：丢掉 {t.dropped}，和送过的一样 {t.same_as_sent}，抽取 {t.extracted}，"
           f"等送云端 {t.pending}，出错 {t.errors}")
+    if t.group_qr:
+        print(f"加群二维码 {t.group_qr} 条（码不上传，后台标「加群」）")
     if cloud:
         print(f"新求单 {t.new_leads} 条（重复的 {t.duplicates} 条没记），token {t.input_tokens}+{t.output_tokens}")
     print(f"线索在 {out / 'leads.jsonl'}，处理记录在 {out / 'processed.jsonl'}")

@@ -27,6 +27,8 @@ from harvestradar.process import lead_key, read_jsonl
 
 BATCH = 100
 ITEM_TYPES = {"alpha", "beta", "unknown"}
+# What the admin app's chat_requests.kind accepts (admin-app migration 0036). The rest is a request.
+KINDS = {"request", "group_qr"}
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
@@ -76,6 +78,7 @@ def to_row(lead: dict, group_ids: dict[str, str] | None = None) -> dict:
     return {
         "group_id": (group_ids or {}).get(lead.get("group", "")),
         "dedup_key": dedup_key(lead),
+        "kind": lead.get("kind") if lead.get("kind") in KINDS else "request",
         "group_name": lead.get("group", ""),
         "sender": lead.get("sender", ""),
         "item_type": lead.get("item_type") if lead.get("item_type") in ITEM_TYPES else "unknown",
