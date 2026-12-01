@@ -120,6 +120,22 @@ class ProcessTest(unittest.TestCase):
         t = self.run_once(cloud)
         self.assertEqual((cloud.calls, t.errors), (["a_00.png"], 1))
 
+    def test_group_qr_is_recorded_even_when_the_prefilter_drops_the_screen(self):
+        qr = "1/28 14:02\n小王\n群聊：周末徒步交流2群\n该二维码7天内(2月4日前)有效，重新进入将更新"
+        self.shot("q_00.png", qr)  # no item words: dropped by the prefilter, never sent to the cloud
+        self.shot("q_01.png", qr + "\nKim\n收到")  # the next screen overlaps: same card, recorded once
+        cloud = FakeCloud({})
+        t = self.run_once(cloud)
+
+        self.assertEqual((cloud.calls, t.dropped, t.group_qr, t.new_leads), ([], 2, 1, 0))
+        [lead] = read_jsonl(self.out / "leads.jsonl")
+        self.assertEqual((lead["kind"], lead["sender"], lead["group"]), ("group_qr", "小王", GROUP))
+        self.assertTrue(lead["file"].endswith("q_00.png"))
+        self.assertEqual((lead["model"], lead["prompt_version"]), ("rule", "qr-v1"))
+
+        # second run: nothing new
+        self.assertEqual(self.run_once(FakeCloud({})).group_qr, 0)
+
     def test_missing_screenshot_and_partial_manifest_line(self):
         self.shot("a_00.png", "求 beta")
         (self.day / "a_00.png").unlink()

@@ -16,7 +16,11 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 const FIELDS = [
   "dedup_key", "group_name", "sender", "item_type", "location", "dates", "male", "female",
   "quote", "sent_at", "sent_time", "extractor_note", "captured_at", "screenshot", "model", "prompt_version", "group_id",
+  // request = asks for an item; group_qr = someone posted a "join our group" QR code (admin-app 0036).
+  // Needs admin-app migration 0036 on the database first, or every insert fails on the unknown column.
+  "kind",
 ] as const;
+const KINDS = new Set(["request", "group_qr"]);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ROWS = 200;
 
@@ -57,6 +61,9 @@ Deno.serve(async (req) => {
   const rows = requests.map((l) => Object.fromEntries(FIELDS.filter((f) => f in l).map((f) => [f, l[f]])));
   if (rows.some((r) => !r.dedup_key || !r.group_name || !r.sender || !r.quote)) {
     return json({ error: "each request needs dedup_key, group_name, sender, quote" }, 400);
+  }
+  if (rows.some((r) => r.kind != null && !KINDS.has(String(r.kind)))) {
+    return json({ error: "kind must be request or group_qr" }, 400);
   }
   if (rows.some((r) => r.group_id != null && !UUID.test(String(r.group_id)))) {
     return json({ error: "group_id must be a uuid" }, 400);

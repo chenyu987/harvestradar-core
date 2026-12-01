@@ -55,6 +55,13 @@ class LeadsSyncTest(unittest.TestCase):
         self.write({**LEAD, "sender": "Kim", "quote": "求 beta"})
         self.assertEqual(self.push(server), (1, 1))
 
+    def test_kind_is_sent(self):
+        self.assertEqual(to_row(LEAD)["kind"], "request")
+        self.assertEqual(to_row({**LEAD, "kind": "group_qr"})["kind"], "group_qr")
+        # offer / carpool / anything else never reaches the sync as anything but a request
+        self.assertEqual(to_row({**LEAD, "kind": "offer"})["kind"], "request")
+        self.assertEqual(to_row({k: v for k, v in LEAD.items() if k != "kind"})["kind"], "request")
+
     def test_failure_is_retried_next_time(self):
         self.write(LEAD)
         self.assertEqual(self.push(FakeServer(fail=True)), (0, 0))
