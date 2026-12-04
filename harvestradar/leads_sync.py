@@ -22,6 +22,7 @@ from pathlib import Path
 import httpx
 
 from harvestradar.collector.timeparse import parse_divider
+from harvestradar.groups import fetch as fetch_groups
 from harvestradar.groups import ids_by_name
 from harvestradar.process import lead_key, read_jsonl
 
@@ -97,13 +98,33 @@ def to_row(lead: dict, group_ids: dict[str, str] | None = None) -> dict:
     }
 
 
+def _post(client: httpx.Client, url: str, token: str, batch: list[dict]) -> int:
+    """One batch; returns how many were new. A refusal carries the server's reason, not just its status."""
+    resp = client.post(url, json={"requests": batch}, headers={"x-ingest-token": token})
+    if resp.is_error:
+        raise httpx.HTTPStatusError(f"{resp.status_code} {resp.text[:300]}", request=resp.request, response=resp)
+    return resp.json().get("inserted", 0)
+
+
 def push(out_dir: Path, url: str, token: str, client: httpx.Client | None = None, log=print) -> tuple[int, int]:
     """Send leads not sent yet. Returns (sent, newly added on the server)."""
     synced_path = out_dir / "leads_synced.txt"
     synced = set(synced_path.read_text().split()) if synced_path.exists() else set()
     ids = ids_by_name(out_dir)
-    rows = [r for r in (to_row(l, ids) for l in read_jsonl(out_dir / "leads.jsonl"))
-            if r["dedup_key"] not in synced and r["sender"] and r["quote"]]
+    rows, unusable = [], []
+    for lead in read_jsonl(out_dir / "leads.jsonl"):
+        r = to_row(lead, ids)
+        if r["dedup_key"] in synced:
+            continue
+        if not (r["sender"] and r["quote"]):  # the admin page can't use it: say so, don't drop it silently
+            log(f"这条没送后台（没认出{'发言人' if not r['sender'] else '原文'}），请人看一眼："
+                f"{r['group_name']} · {r['screenshot']}「{r['quote']}」")
+            unusable.append(r["dedup_key"])
+            continue
+        rows.append(r)
+    if unusable:  # said once; it won't become sendable later
+        with synced_path.open("a") as f:
+            f.writelines(k + "\n" for k in unusable)
     if not rows:
         return 0, 0
     client = client or httpx.Client(timeout=30)
@@ -111,10 +132,20 @@ def push(out_dir: Path, url: str, token: str, client: httpx.Client | None = None
     for i in range(0, len(rows), BATCH):
         batch = rows[i:i + BATCH]
         try:
-            resp = client.post(url, json={"requests": batch}, headers={"x-ingest-token": token})
-            resp.raise_for_status()
-            added += resp.json().get("inserted", 0)
-        except (httpx.HTTPError, ValueError) as e:
+            try:
+                added += _post(client, url, token, batch)
+            except httpx.HTTPStatusError as e:
+                # A group deleted from the admin list after groups.json was saved: its id no longer
+                # exists and the whole batch is refused (2026-12-04, 144 leads stuck). Ask for the
+                # list as it is now and send those leads without a group id; the name still shows.
+                if "group_id_fkey" not in e.response.text:
+                    raise
+                live = {g["id"] for g in fetch_groups(url, token, client)}
+                gone = sorted({r["group_name"] for r in batch if r["group_id"] and r["group_id"] not in live})
+                log(f"这些群已经不在后台群名单里，求单不带群编号送：{'、'.join(gone)}")
+                batch = [{**r, "group_id": r["group_id"] if r["group_id"] in live else None} for r in batch]
+                added += _post(client, url, token, batch)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
             log(f"求单没送上后台（下次再送）：{e}")
             break
         with synced_path.open("a") as f:
