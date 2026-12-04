@@ -15,9 +15,15 @@ LEAD = {"sender": "Alex", "kind": "request", "item_type": "beta", "location": "r
         "captured_at": "2026-01-28T15:00:00", "model": "gemini-test", "prompt_version": "v1"}
 
 
+LIVE_ID = "11111111-1111-1111-1111-111111111111"
+GONE_ID = "22222222-2222-2222-2222-222222222222"
+
+
 class FakeServer:
-    def __init__(self, fail=False):
-        self.fail, self.calls, self.rows = fail, [], {}
+    """groups: the ids in chat_groups (None: don't check); a row naming another id is refused like Postgres does."""
+
+    def __init__(self, fail=False, groups=None):
+        self.fail, self.calls, self.rows, self.groups = fail, [], {}, groups
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.calls.append(request)
@@ -25,7 +31,13 @@ class FakeServer:
             return httpx.Response(500, json={"error": "down"})
         if request.headers.get("x-ingest-token") != "tok":
             return httpx.Response(401, json={"error": "bad token"})
-        new = [r for r in json.loads(request.content)["requests"] if r["dedup_key"] not in self.rows]
+        if request.method == "GET":
+            return httpx.Response(200, json={"groups": [{"id": g, "name": g} for g in self.groups or []]})
+        batch = json.loads(request.content)["requests"]
+        if self.groups is not None and any(r.get("group_id") and r["group_id"] not in self.groups for r in batch):
+            return httpx.Response(500, json={"error": 'insert or update on table "chat_requests" violates '
+                                                       'foreign key constraint "chat_requests_group_id_fkey"'})
+        new = [r for r in batch if r["dedup_key"] not in self.rows]
         self.rows.update((r["dedup_key"], r) for r in new)
         return httpx.Response(200, json={"received": 1, "inserted": len(new)})
 
@@ -61,6 +73,37 @@ class LeadsSyncTest(unittest.TestCase):
         # offer / carpool / anything else never reaches the sync as anything but a request
         self.assertEqual(to_row({**LEAD, "kind": "offer"})["kind"], "request")
         self.assertEqual(to_row({k: v for k, v in LEAD.items() if k != "kind"})["kind"], "request")
+
+    def test_deleted_group_does_not_hold_up_the_batch(self):
+        (self.out / "groups.json").write_text(json.dumps([{"id": LIVE_ID, "name": "在抓的群"},
+                                                          {"id": GONE_ID, "name": "删掉的群"}]))
+        self.write({**LEAD, "group": "在抓的群"}, {**LEAD, "group": "删掉的群", "sender": "Sam"})
+        server, logs = FakeServer(groups={LIVE_ID}), []
+        got = push(self.out, "https://x/f", "tok", log=logs.append,
+                   client=httpx.Client(transport=httpx.MockTransport(server)))
+        self.assertEqual(got, (2, 2))
+        self.assertEqual({r["group_name"]: r["group_id"] for r in server.rows.values()},
+                         {"在抓的群": LIVE_ID, "删掉的群": None})
+        self.assertTrue(any("删掉的群" in l for l in logs))
+        self.assertEqual(self.push(server), (0, 0))  # marked as sent
+
+    def test_refusal_says_why(self):
+        self.write(LEAD)
+        logs = []
+        push(self.out, "https://x/f", "tok", log=logs.append,
+             client=httpx.Client(transport=httpx.MockTransport(FakeServer(fail=True))))
+        self.assertIn("down", logs[-1])
+
+    def test_lead_without_sender_is_reported_once(self):
+        self.write(LEAD, {**LEAD, "sender": "", "quote": "有租betaitem的吗"})
+        logs = []
+        push_ = lambda: push(self.out, "https://x/f", "tok", log=logs.append,
+                             client=httpx.Client(transport=httpx.MockTransport(FakeServer())))
+        self.assertEqual(push_(), (1, 1))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("有租betaitem的吗", logs[0])
+        self.assertEqual(push_(), (0, 0))
+        self.assertEqual(len(logs), 1)  # not repeated every run
 
     def test_failure_is_retried_next_time(self):
         self.write(LEAD)
