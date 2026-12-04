@@ -22,7 +22,7 @@ from datetime import datetime
 
 from harvestradar.collector.timeparse import parse_divider
 
-QR_RULE_VERSION = "v1"
+QR_RULE_VERSION = "v2"  # v2 (2026-12-05): the card's header "群聊：…" counts on its own
 
 # Text printed on the QR card or the invitation card, Chinese and English ChatApp.
 MARKERS = re.compile(
@@ -33,6 +33,10 @@ MARKERS = re.compile(
     r"|invited you to join (the )?group chat",
     re.I,
 )
+# The QR card's header, the group's name after "群聊：". 2026-12-05 a real card was missed: its
+# small print ("该二维码7天内(12月11日前)有效…") is tiny grey text under the code, and that was all v1 looked for.
+HEADER = re.compile(r"^\s*(群聊|group chat)\s*[:：]", re.I)
+CARD_SPAN = 8  # lines from the header down to the small print; the code itself can leave a few noise lines
 # Card lines that are not the sender: the group name on the card, the marker, "scan to join".
 CARD_LINE = re.compile(r"群聊|二维码|扫一扫|group chat|qr code|scan", re.I)
 NAME_MAX = 20  # a ChatApp name line (names and group nicknames are at most 16); longer lines are messages
@@ -55,14 +59,27 @@ def group_qr_leads(ocr_text: str, captured_at: str | None = None) -> list[dict]:
         now = datetime.now()
     leads, used = [], set()
     for i, line in enumerate(lines):
-        if i in used or not MARKERS.search(line):
+        if i in used:
             continue
-        # the card: the marker line plus the card lines right above it (the group name on the card)
-        start = i
-        while start > 0 and lines[start - 1] and CARD_LINE.search(lines[start - 1]) and not _divider(lines[start - 1], now):
-            start -= 1
-        used.update(range(start, i + 1))
-        quote = " ".join(l for l in lines[start:i + 1] if l)
+        if HEADER.match(line):
+            # The card's own header "群聊：<group>": big enough to read even when the small print at the
+            # bottom is not. Down to that small print is one card; between them sit the QR code's OCR
+            # noise and lines like "snowfox.life", which are not the sender.
+            start = end = i
+            for j in range(i + 1, min(len(lines), i + 1 + CARD_SPAN)):
+                if MARKERS.search(lines[j]):
+                    end = j
+                    break
+            quote = line  # the header alone: the same card read with or without its small print is one record
+        elif MARKERS.search(line):
+            # the small print (or an invitation card) with no header read above it
+            start = end = i
+            while start > 0 and lines[start - 1] and CARD_LINE.search(lines[start - 1]) and not _divider(lines[start - 1], now):
+                start -= 1
+            quote = " ".join(l for l in lines[start:i + 1] if l)
+        else:
+            continue
+        used.update(range(start, end + 1))
         sender, sent_at, first = NO_SENDER, "", True
         for j in range(start - 1, -1, -1):
             above = lines[j]

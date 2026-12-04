@@ -131,7 +131,7 @@ class ProcessTest(unittest.TestCase):
         [lead] = read_jsonl(self.out / "leads.jsonl")
         self.assertEqual((lead["kind"], lead["sender"], lead["group"]), ("group_qr", "小王", GROUP))
         self.assertTrue(lead["file"].endswith("q_00.png"))
-        self.assertEqual((lead["model"], lead["prompt_version"]), ("rule", "qr-v1"))
+        self.assertEqual((lead["model"], lead["prompt_version"]), ("rule", "qr-v2"))
 
         # second run: nothing new
         self.assertEqual(self.run_once(FakeCloud({})).group_qr, 0)
